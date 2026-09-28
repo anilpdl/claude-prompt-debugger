@@ -1,0 +1,12 @@
+{
+  "name": "prompt-debugger",
+  "description": "Tools to debug Claude Code token usage.",
+  "owner": { "name": "anilpdl" },
+  "plugins": [
+    {
+      "name": "prompt-debugger",
+      "source": "./",
+      "description": "Debug Claude Code token usage step by step."
+    }
+  ]
+}
