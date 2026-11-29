@@ -1,0 +1,21 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Run offline tests
+        run: |
+          uv run --no-project --python 3.12 \
+            --with claude-agent-sdk==0.2.175 --with textual==8.2.8 \
+            --with pytest==9.2.0 pytest -q -p no:cacheprovider tests

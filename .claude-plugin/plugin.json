@@ -2,6 +2,17 @@
   "name": "prompt-debugger",
   "version": "0.1.0",
   "description": "Debug Claude Code token usage step by step: per-call context, cache hits/misses, cost, and an interactive step debugger.",
-  "author": { "name": "anilpdl" },
-  "keywords": ["tokens", "cost", "cache", "debugging", "context"]
+  "author": {
+    "name": "anilpdl"
+  },
+  "keywords": [
+    "tokens",
+    "cost",
+    "cache",
+    "debugging",
+    "context"
+  ],
+  "homepage": "https://github.com/anilpdl/claude-prompt-debugger",
+  "repository": "https://github.com/anilpdl/claude-prompt-debugger",
+  "license": "MIT"
 }

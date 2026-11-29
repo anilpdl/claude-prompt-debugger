@@ -9,7 +9,9 @@ Two tools, both in `skills/debug-prompt/`:
 | Tool | What it does |
 | --- | --- |
 | `debug_prompt.py` | Non-interactive report. Runs a prompt headless (`claude -p`), or reads a saved run or a session log. Standard library only. |
-| `debugger.py` | Interactive TUI, like a code debugger: pause before each tool call, step, continue, breakpoints, skip or edit a tool call, inspect the context at any step. Uses the Claude Agent SDK and Textual (installed by `uv`). |
+| `debugger.py` | Interactive TUI (terminal user interface), like a code debugger: pause before each tool call, step, continue, breakpoints, skip or edit a tool call, inspect the context at any step. Uses the Claude Agent SDK and Textual (installed by `uv`). |
+
+![debugger.py browsing a finished session](docs/debugger.svg)
 
 ## Requirements
 
@@ -18,36 +20,35 @@ Two tools, both in `skills/debug-prompt/`:
   version can differ from yours. It uses the same login and settings.
 - Python 3.10+ for `debug_prompt.py`
 - [`uv`](https://docs.astral.sh/uv/) for `debugger.py` (it installs the Claude Agent SDK and Textual)
+- Docker, only for the container tests
 
 ## Install
-
-`<owner>/<repo>` below is where this repo is hosted (for example on GitHub). Before it is
-pushed, use the local path of your clone instead (`/path/to/claude-prompt-debugger`).
 
 As a skill with the [`skills`](https://github.com/vercel-labs/skills) CLI (gives you
 `/debug-prompt`):
 
 ```sh
 # see what would be installed, without installing
-npx skills add <owner>/<repo> --list
+npx skills add anilpdl/claude-prompt-debugger --list
 
 # install for all your projects (~/.claude/skills); drop -g to install into ./.claude/skills
-npx skills add <owner>/<repo> -g -a claude-code
+npx skills add anilpdl/claude-prompt-debugger -g -a claude-code
 ```
 
 Or as a Claude Code plugin (the skill is then `/prompt-debugger:debug-prompt`; the short
 `/debug-prompt` also works when no other command has that name):
 
 ```
-/plugin marketplace add <owner>/<repo>
+/plugin marketplace add anilpdl/claude-prompt-debugger
 /plugin install prompt-debugger@prompt-debugger
 ```
 
 To try the plugin for one session without installing it (needs a local clone):
 
 ```sh
-claude --plugin-dir /path/to/claude-prompt-debugger
-claude plugin validate /path/to/claude-prompt-debugger   # check the manifests
+git clone https://github.com/anilpdl/claude-prompt-debugger.git
+claude --plugin-dir ./claude-prompt-debugger
+claude plugin validate ./claude-prompt-debugger   # check the manifests
 ```
 
 ## Use
@@ -55,7 +56,7 @@ claude plugin validate /path/to/claude-prompt-debugger   # check the manifests
 In Claude Code:
 
 ```
-/debug-prompt "find where OMS validates order size"
+/debug-prompt "find where the config file is parsed"
 /debug-prompt --model sonnet --max-turns 10 "..."
 /debug-prompt session              # trace the current session log
 /debug-prompt replay <run.jsonl>   # re-read a saved run
@@ -66,6 +67,7 @@ In a terminal, from the repo root (keeps the report out of your session's contex
 
 ```sh
 python3 skills/debug-prompt/debug_prompt.py run "your prompt"
+python3 skills/debug-prompt/debug_prompt.py session --last 10 --min 500   # last 10 calls, fold items under 500 tokens
 uv run skills/debug-prompt/debugger.py "your prompt"
 uv run skills/debug-prompt/debugger.py --break 'delta > 5000' --continue "your prompt"
 uv run skills/debug-prompt/debugger.py --session     # browse the latest session with calls
@@ -147,8 +149,13 @@ uv run --no-project --with claude-agent-sdk==0.2.175 --with textual==8.2.8 \
 docker/run.sh build && docker/run.sh nomodel                    # in a throwaway container
 ```
 
-`docker/run.sh` lists the other stages. The live ones need a token in `.env` and use
-`--model haiku`. No container gets your `~/.claude` or a real project: the `config`
-stage builds a fake config and a fake project inside the container, and checks that
-its CLAUDE.md files, memory and skill loaded. Your own baseline comes from the command
-in "Measure your own baseline".
+`docker/run.sh` lists the other stages. The live ones use `--model haiku` and need a token
+in `.env`, as `CLAUDE_CODE_OAUTH_TOKEN=...` (from `claude setup-token`) or
+`ANTHROPIC_AUTH_TOKEN=...`. `.env` is in `.gitignore`. No container gets your `~/.claude`
+or a real project: the `config` stage builds a fake config and a fake project inside the
+container, and checks that its CLAUDE.md files, memory and skill loaded. Your own baseline
+comes from the command in "Measure your own baseline".
+
+## License
+
+[MIT](LICENSE)
