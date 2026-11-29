@@ -32,7 +32,7 @@ Look at the first word of the arguments:
   `uv run ${CLAUDE_SKILL_DIR}/debugger.py "<prompt>"`, or
   `uv run ${CLAUDE_SKILL_DIR}/debugger.py --session` to browse a finished session.
 - **anything else** → it is the prompt. Put any leading flags (`--model X`, `--max-turns N`,
-  `--allow-writes`) on the command line, and pass the prompt text through a quoted heredoc
+  `--allow-writes`, `--allow-bash`) on the command line, and pass the prompt text through a quoted heredoc
   so quotes and newlines survive:
 
   ```sh
@@ -43,7 +43,8 @@ Look at the first word of the arguments:
 
 Run it with a Bash timeout of 600000. The prompt really runs in the current directory in a
 separate headless session; Edit/Write/NotebookEdit are blocked unless `--allow-writes` was
-given. Do not carry out the prompt yourself.
+given, and Bash commands that need permission are refused unless `--allow-bash` was given.
+Do not carry out the prompt yourself.
 
 ## After it finishes
 
@@ -53,8 +54,8 @@ the report has a legend.
 
 Two things to keep in mind when you read it:
 
-- An output count shown as `~N` is an estimate from the reply text (the headless stream only
-  has a placeholder count, and the real per-model total could not be matched to the steps).
-  Thinking tokens are not in the estimate, so it is a lower bound.
+- An output count or cost shown with `~` is an estimate from the reply text (the headless stream
+  only has a placeholder count). When the run's total matches the steps, the estimates are scaled
+  to add up to it, but each one can still be above or below the real count.
 - Session logs are priced from the log's own cost-state entry when it has one; `--price-in`
   is only needed for logs without it.

@@ -5,8 +5,11 @@
   "plugins": [
     {
       "name": "prompt-debugger",
-      "source": "./",
-      "description": "Debug Claude Code token usage step by step."
+      "source": "./skills/debug-prompt",
+      "description": "Debug Claude Code token usage step by step.",
+      "version": "0.1.0",
+      "strict": false,
+      "skills": ["./"]
     }
   ]
 }

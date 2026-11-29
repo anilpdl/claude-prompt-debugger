@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["claude-agent-sdk", "textual"]
+# dependencies = ["claude-agent-sdk==0.2.175", "textual==8.2.8"]
+# [tool.uv]
+# exclude-newer = "2026-10-31T00:00:00Z"  # holds the packages these two bring in as well
 # ///
 """Prompt debugger: step through a Claude Code run like a code debugger.
 
@@ -9,8 +11,9 @@
                      [--allow-writes] [--cwd DIR] [--price-in USD] PROMPT...
   uv run debugger.py --session [ID|PATH]     browse a finished session (no live run)
 
-The run pauses before every tool call (step mode), or only when a breakpoint
-hits (continue mode). Tools that Claude Code would ask permission for always pause.
+The run pauses before every tool call that may run (step mode), or only when a
+breakpoint hits (continue mode). Edit, Write and NotebookEdit are refused with no
+pause unless --allow-writes is given. Tools that Claude Code would ask permission for always pause.
 
 Keys:  n / F10 step · c / F5 continue · s skip tool · e edit tool input
        b add breakpoint · x clear breakpoints · q quit
@@ -19,11 +22,16 @@ Keys:  n / F10 step · c / F5 continue · s skip tool · e edit tool input
 
 Breakpoint variables: step ctx delta read write out tool result miss thread cost
   delta > 5000      tool == "Bash"      result > 3000      miss      ctx > 80000
+In a live run `cost` is only known with --price-in; without it, cost is unknown until
+the end. Before a tool runs, `result` is unknown. A test that needs an unknown value
+does not hit, so 'not result > 3000' waits for the result.
+In a live run `out` and `cost` use an output estimate, shown with ~ on the screen.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import dataclasses
 import json
@@ -31,6 +39,8 @@ import os
 import sys
 from pathlib import Path
 
+# No __pycache__ in the skill folder: a plugin installed from a clone would copy it.
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import debug_prompt as dp  # noqa: E402
 
@@ -45,6 +55,9 @@ from claude_agent_sdk import (  # noqa: E402
     ServerToolResultBlock,
     ServerToolUseBlock,
     SystemMessage,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+    TaskUpdatedMessage,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -53,15 +66,25 @@ from claude_agent_sdk import (  # noqa: E402
 )
 from rich.markup import escape  # noqa: E402
 from rich.table import Table  # noqa: E402
+from rich.text import Text  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
 from textual.binding import Binding  # noqa: E402
 from textual.containers import Grid, Vertical  # noqa: E402
+from textual.content import Content  # noqa: E402
 from textual.screen import ModalScreen  # noqa: E402
 from textual.widgets import DataTable, Footer, Header, Input, Label, Static, TextArea  # noqa: E402
 
 # The SDK gives each hook 60 seconds by default. A paused hook waits for the
 # user, so give it a whole day instead of letting the tool run on its own.
 HOOK_TIMEOUT = 24 * 60 * 60
+
+# A background subagent ends the run with a second result, after the first one. Only the CLI
+# knows if another turn is owed, and it reports that as a state when this is set.
+CLI_ENV = {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"}
+TASK_DONE = {"completed", "failed", "stopped", "killed"}
+# After a result, the run waits for background work. The SDK gives up on that after 10
+# minutes with no message, and so does the debugger.
+QUIET_LIMIT = 10 * 60
 
 BP_VARS = ("step", "ctx", "delta", "read", "write", "out", "tool", "result", "miss",
            "thread", "cost")
@@ -106,6 +129,12 @@ def stream_event(msg):
                 "message": {"content": content}}
     if isinstance(msg, SystemMessage):
         return {"type": "system", "subtype": msg.subtype, **(msg.data or {})}
+    if isinstance(msg, ResultMessage):
+        return {"type": "result", "parent_tool_use_id": None,
+                "total_cost_usd": msg.total_cost_usd, "duration_ms": msg.duration_ms,
+                "num_turns": msg.num_turns, "subtype": msg.subtype, "is_error": msg.is_error,
+                "result": msg.result or "; ".join(msg.errors or []),
+                "modelUsage": msg.model_usage or {}, "usage": msg.usage or {}}
     return None
 
 
@@ -127,7 +156,37 @@ def context_items(run, s):
                           prev["usage"].get("output_tokens", 0), dp.blocks_text(prev["blocks"])))
         for kind, label, tok, text in st["fed"]:
             items.append((st["n"], kind, label, tok, text))
+        ux = (st.get("unexplained") or 0) if k else 0
+        if ux > 0:  # as 'not in the log' in the text report
+            items.append((st["n"], "hidden", "not in the log", ux,
+                          "The context grew by more than the log shows at this step, for "
+                          "example from system reminders or hidden content."))
+        elif ux < 0:  # as 'removed' in the text report, so the rows add up to the context
+            items.append((st["n"], "removed", "removed (old thinking, cleared tool results)",
+                          ux, "The context grew by less than the log shows at this step: "
+                          "Claude Code dropped some older content, or the estimate is high."))
     return items
+
+
+class Unknown:
+    """A breakpoint value that is not known yet, such as `result` before the tool runs."""
+
+    def __repr__(self):
+        return "unknown"
+
+
+UNKNOWN = Unknown()
+
+
+def bp_hits(expr, env):
+    """True when the breakpoint `expr` hits. A breakpoint that reads a value that is not
+    known yet (`result` before the tool runs, `cost` before the price) does not hit, in
+    any part: 'delta > 5000 or result > 3000' waits for the result."""
+    tree = ast.parse(expr, "<breakpoint>", "eval")
+    if any(isinstance(n, ast.Name) and isinstance(env.get(n.id), Unknown)
+           for n in ast.walk(tree)):
+        return False
+    return bool(eval(compile(tree, "<breakpoint>", "eval"), {"__builtins__": {}}, env))  # noqa: S307
 
 
 def uses_result(expr):
@@ -136,6 +195,22 @@ def uses_result(expr):
         return "result" in compile(expr, "<breakpoint>", "eval").co_names
     except SyntaxError:
         return False
+
+
+def break_error(expr):
+    """Why a breakpoint can never work, or None when it is fine."""
+    try:
+        tree = ast.parse(expr, "<breakpoint>", "eval")
+    except (SyntaxError, ValueError) as e:
+        return f"bad expression: {getattr(e, 'msg', e)}"
+    unknown = sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} - set(BP_VARS))
+    if unknown:
+        return f"unknown name {', '.join(unknown)}: use {' '.join(BP_VARS)}, and quote text"
+    return None
+
+
+COST_WARNING = "cost is not known until the run ends: pass --price-in for a cost breakpoint"
+OUT_WARNING = "out is an estimate in a live run (about 4 characters per token): it can miss calls"
 
 
 class AskScreen(ModalScreen):
@@ -176,7 +251,7 @@ class EditScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
             yield Label(f"Edit input for {self.tool} (JSON) · "
-                        "ctrl+s run with this input · esc cancel")
+                        "ctrl+s run with this input · esc cancel", markup=False)
             yield TextArea(self.text)
 
     def action_save(self):
@@ -223,10 +298,15 @@ class Debugger(App):
         self.fut = None
         self.pause_lock = asyncio.Lock()
         self.approved = set()
+        self.edited = {}  # tool_use_id -> the input the user gave it
         self.selected = None
         self.items = []
         self.threads = {}
         self.last_n = None  # last step number at the previous refresh_view
+        self.bp_errors = set()  # breakpoints whose error the user has already seen
+        self.ctx_step = None  # the step the context pane shows
+        self.failed = False  # the run ended badly, so the exit code is 1
+        self.quiet = False  # no message came for QUIET_LIMIT after a result
 
     # ------------------------------------------------------------- layout
 
@@ -251,37 +331,56 @@ class Debugger(App):
             self.query_one(f"#{wid}").border_title = title
         if self.live:
             self.sub_title = dp.clip(self.args.prompt, 80)
+            self.warn_breaks(self.breakpoints)
             self.run_worker(self.drive(), exclusive=True)
         else:
             self.transcript = self.find_session(self.args.session)
-            self.sub_title = f"session {self.transcript.stem}"
+            if self.transcript.exists():
+                self.sub_title = f"session {self.transcript.stem}"
             self.reload()
         self.refresh_view()
         steps.focus()
 
     def find_session(self, arg):
-        path = Path(arg).expanduser() if arg else None
-        if path and path.exists():
+        if arg:
+            path = dp.session_file(arg, self.args.cwd)
+            if not path.exists():
+                self.exit(return_code=1, message=Text(f"session not found: {path}"))
             return path
         project = dp.project_dir(self.args.cwd)
-        if arg:
-            return project / f"{arg}.jsonl"
-        logs = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
-        if not logs:
-            self.exit(message=f"no session logs in {project}")
+        path = dp.latest_session(project)
+        if path is None:
+            self.exit(return_code=1, message=Text(f"no session logs in {project}"))
             return project / "missing.jsonl"
-        return logs[0]
+        return path
 
     # ------------------------------------------------------------- data
 
+    def apply_edits(self):
+        """Put the input the user edited on the stored calls: the stream only has the old one."""
+        for ev in self.events if self.edited else ():
+            for b in ev["message"]["content"] if ev.get("type") == "assistant" else ():
+                if b.get("type") == "tool_use" and b.get("id") in self.edited:
+                    b["input"], b["edited"] = self.edited[b["id"]], True
+
+    def note_edit(self, tool_use_id, tool_input):
+        if tool_use_id:
+            self.edited[tool_use_id] = tool_input
+        self.reload()
+        self.refresh_view()
+
     def reload(self):
         if self.live:
+            self.apply_edits()
             run = dp.parse(self.events, self.args.prompt)
         elif self.transcript and self.transcript.exists():
-            run = dp.parse(dp.load_events(self.transcript))
+            try:
+                run = dp.parse(dp.load_session(self.transcript))
+            except OSError as e:
+                self.status = f"error: cannot read {self.transcript}: {e.strerror or e}"
+                return
         else:
             return
-        run["result"] = self.result
         dp.analyse(run, self.args.price_in)
         self.run_data = run
         dp.thread_names(run["steps"], self.threads)
@@ -290,13 +389,18 @@ class Debugger(App):
         return next((s for s in self.run_data["steps"] if s["n"] == n), None)
 
     def step_for_tool(self, tool_use_id):
+        """The step that made this tool call, or None when the stream has not brought it
+        yet. Another step would give a breakpoint the wrong numbers."""
         for s in self.run_data["steps"]:
             if any(b.get("id") == tool_use_id for b in s["blocks"]):
                 return s
-        return self.run_data["steps"][-1] if self.run_data["steps"] else None
+        return None
 
     async def wait_for_step(self, tool_use_id):
         """The stream can reach us just after the hook; wait until it has this tool call."""
+        if not tool_use_id:  # nothing to look for, so waiting would only delay the call
+            self.reload()
+            return
         for _ in range(20):
             self.reload()
             if tool_use_id and any(any(b.get("id") == tool_use_id for b in s["blocks"])
@@ -304,32 +408,68 @@ class Debugger(App):
                 return
             await asyncio.sleep(0.1)
 
-    def bp_vars(self, s, tool="", result=0):
-        u = s["usage"] if s else {}
+    def bp_vars(self, s, tool="", result=UNKNOWN):
+        """The breakpoint values. With no step (the stream is late), every value of the
+        step is unknown, so only breakpoints on tool and result can hit."""
+        if not s:
+            return {**{name: UNKNOWN for name in BP_VARS}, "tool": tool, "result": result}
+        u = s["usage"]
         return {
-            "step": s["n"] if s else 0,
-            "ctx": s["ctx"] if s else 0,
-            "delta": (s["delta"] or 0) if s else 0,
+            "step": s["n"],
+            "ctx": s["ctx"],
+            "delta": s["delta"] or 0,
             "read": u.get("cache_read_input_tokens", 0),
             "write": u.get("cache_creation_input_tokens", 0),
             "out": u.get("output_tokens", 0),
             "tool": tool,
             "result": result,
-            "miss": bool(s and any(w.startswith("cache miss") for w in s["warn"])),
-            "thread": self.threads.get(s["thread"], "") if s else "",
-            "cost": (s["cost"] or 0) if s else 0,
+            "miss": any(w.startswith("cache miss") for w in s["warn"]),
+            "thread": self.threads.get(s["thread"], ""),
+            # None until a price is known: a cost test must not hit on a made-up 0.
+            "cost": UNKNOWN if s["cost"] is None else s["cost"],
         }
 
     def hit(self, env, only_result=False):
+        """The first breakpoint that hits, as a reason text, or None. Before the tool runs,
+        `result` is unknown, so a breakpoint that reads it waits until after the tool.
+        After it (only_result), only those breakpoints are checked: the others were
+        already checked before the tool."""
+        expr = self.hit_expr(env, only_result)
+        return expr and f"breakpoint: {expr}"
+
+    def hit_expr(self, env, only_result=False):
         for expr in self.breakpoints:
-            if only_result != uses_result(expr):
+            if only_result and not uses_result(expr):
                 continue
             try:
-                if eval(expr, {"__builtins__": {}}, env):  # noqa: S307 - the user's own input
-                    return f"breakpoint: {expr}"
-            except Exception:  # noqa: BLE001 - a bad expression just never hits
-                pass
+                if bp_hits(expr, env):
+                    return expr
+            except Exception as e:  # noqa: BLE001 - a bad expression must not stop the run
+                if expr not in self.bp_errors:
+                    self.bp_errors.add(expr)
+                    self.notify(f"breakpoint {expr} failed: {e}", severity="error", markup=False)
         return None
+
+    def warn_breaks(self, exprs):
+        """Say so when a breakpoint reads a value a live run does not know exactly."""
+        if not self.live:
+            return
+        names = {n for x in exprs for n in compile(x, "<breakpoint>", "eval").co_names}
+        if "cost" in names and not self.args.price_in:
+            self.notify(COST_WARNING, severity="warning", timeout=15)
+        if "out" in names:
+            self.notify(OUT_WARNING, severity="warning", timeout=15)
+
+    def end_status(self):
+        r = dp.failed_result(self.run_data)
+        if r:
+            return "failed: " + dp.clip(r.get("result") or r.get("subtype") or "unknown error", 150)
+        if not self.result:
+            return "stopped: the run ended with no result, so steps can be missing"
+        if self.quiet:
+            return (f"stopped: no message for {QUIET_LIMIT // 60} minutes after the result, "
+                    "so background work may be missing")
+        return "finished"
 
     # ------------------------------------------------------------- agent
 
@@ -339,6 +479,7 @@ class Debugger(App):
             cwd=self.args.cwd,
             model=self.args.model,
             max_turns=self.args.max_turns,
+            env=CLI_ENV,
             system_prompt={"type": "preset", "preset": "claude_code"},
             setting_sources=["user", "project", "local"],
             disallowed_tools=[] if self.args.allow_writes else ["Edit", "Write", "NotebookEdit"],
@@ -356,28 +497,81 @@ class Debugger(App):
             async with ClaudeSDKClient(options=options) as client:
                 self.client = client
                 await client.query(self.args.prompt)
-                async for msg in client.receive_response():
-                    ev = stream_event(msg)
-                    if ev:
-                        self.events.append(ev)
-                    if isinstance(msg, SystemMessage) and msg.subtype == "init":
-                        sid = msg.data.get("session_id")
-                        if sid and not self.transcript:
-                            self.transcript = dp.project_dir(self.args.cwd) / f"{sid}.jsonl"
-                    elif isinstance(msg, ResultMessage):
-                        self.result = {
-                            "total_cost_usd": msg.total_cost_usd,
-                            "duration_ms": msg.duration_ms,
-                            "num_turns": msg.num_turns,
-                            "subtype": msg.subtype,
-                            "modelUsage": msg.model_usage or {},
-                        }
-                    self.reload()
-                    self.refresh_view()
-            self.status = "finished"
+                async for msg in self.run_messages(client):
+                    self.on_message(msg)
+            self.status = self.end_status()
         except Exception as e:  # noqa: BLE001 - show any SDK failure in the UI
-            self.status = f"error: {e}"
+            # The SDK raises when claude exits with an error after it sent a failed
+            # result; the result has the better text.
+            failed = dp.failed_result(self.run_data)
+            self.status = self.end_status() if failed else "error: " + dp.clip(e, 150)
+        self.failed = self.status != "finished"
         self.client = None
+        self.reload()
+        self.refresh_view()
+
+    async def run_messages(self, client):
+        """All messages of the run, up to its end.
+
+        receive_response() stops at the first result, which would drop the steps of a
+        background subagent. The run is over when the CLI reports "idle" after a result: it
+        stays "running" while a subagent is live or a follow-up turn is owed. A CLI that reports
+        no state ends at a result with no task open, the same rule as the SDK. A paused call
+        always holds the run open. After a result, QUIET_LIMIT with no message ends the run,
+        as in the SDK, so a task that never ends cannot hold it open for ever.
+        """
+        stream = client.receive_messages()
+        running, state, results, last_turn, waiting = set(), None, 0, False, None
+        loop = asyncio.get_running_loop()
+        last_msg = loop.time()
+        try:
+            while True:
+                if not self.pause_lock.locked() and (last_turn or (results and state == "idle")):
+                    return
+                if waiting is None:
+                    waiting = asyncio.ensure_future(stream.__anext__())
+                done, _ = await asyncio.wait({waiting}, timeout=1)
+                if not done:
+                    if self.pause_lock.locked():
+                        last_msg = loop.time()  # the user, not the run, is what we wait for
+                    elif results and loop.time() - last_msg > QUIET_LIMIT:
+                        self.quiet = True
+                        return
+                    continue
+                last_msg = loop.time()
+                try:
+                    msg = waiting.result()
+                except StopAsyncIteration:
+                    return
+                waiting = None
+                if isinstance(msg, TaskStartedMessage):
+                    running.add(msg.task_id)
+                elif isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
+                    if msg.status in TASK_DONE:
+                        running.discard(msg.task_id)
+                elif isinstance(msg, SystemMessage) and msg.subtype == "session_state_changed":
+                    state = msg.data.get("state")
+                yield msg
+                if isinstance(msg, ResultMessage):
+                    results += 1
+                    last_turn = state is None and not running
+                    self.status = "waiting for background work"
+                    self.refresh_view()
+        finally:
+            if waiting is not None:
+                waiting.cancel()
+
+    def on_message(self, msg):
+        ev = stream_event(msg)
+        if ev:
+            ev = dp.no_half_emoji(ev)
+            self.events.append(ev)
+        if isinstance(msg, SystemMessage) and msg.subtype == "init":
+            sid = msg.data.get("session_id")
+            if sid and not self.transcript:
+                self.transcript = dp.project_dir(self.args.cwd) / f"{sid}.jsonl"
+        elif isinstance(msg, ResultMessage):
+            self.result = ev
         self.reload()
         self.refresh_view()
 
@@ -389,7 +583,10 @@ class Debugger(App):
         s = self.step_for_tool(tool_use_id)
 
         def why():
-            return "step" if self.mode == "step" else self.hit(self.bp_vars(s, tool=tool))
+            if self.mode == "step":
+                return "step"
+            # Look again: a step that was late may have come in while this call waited.
+            return self.hit(self.bp_vars(self.step_for_tool(tool_use_id), tool=tool))
 
         if not why():
             return {}
@@ -401,13 +598,14 @@ class Debugger(App):
                 "permissionDecisionReason": "Skipped by the user in the prompt debugger.",
             }}
         if kind == "edit":
+            self.note_edit(tool_use_id, payload)
             return {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "allow",
                 "permissionDecisionReason": "Input edited by the user in the prompt debugger.",
                 "updatedInput": payload,
             }}
-        if tool_use_id:
+        if kind == "go" and tool_use_id:
             self.approved.add(tool_use_id)  # the user has seen this call already
         return {}
 
@@ -420,7 +618,8 @@ class Debugger(App):
         tool = data.get("tool_name", "?")
 
         def why():
-            reason = self.hit(self.bp_vars(s, tool=tool, result=size), only_result=True)
+            reason = self.hit(self.bp_vars(self.step_for_tool(tool_use_id), tool=tool,
+                                           result=size), only_result=True)
             return reason and f"{reason} (~{dp.fmt(size)} tokens)"
 
         if why():
@@ -438,12 +637,17 @@ class Debugger(App):
         if kind == "skip":
             return PermissionResultDeny(message="Denied by the user in the prompt debugger.")
         if kind == "edit":
+            self.note_edit(tool_use_id, payload)
             return PermissionResultAllow(updated_input=payload)
         return PermissionResultAllow()
 
     async def pause(self, where, reason, tool, tool_input, step):
         """Wait for the user. `reason` is a text, or a function that returns one
-        (or None when there is no longer a reason to stop)."""
+        (or None when there is no longer a reason to stop).
+
+        Returns (kind, payload). Kind "none" means the call never paused, so the
+        user has not seen it and it must not count as approved.
+        """
         async with self.pause_lock:  # parallel tool calls pause one at a time
             if callable(reason):
                 # Parallel calls wait here while the user handles an earlier
@@ -451,7 +655,7 @@ class Debugger(App):
                 # breakpoints meanwhile. Check again now that it is our turn.
                 reason = reason()
                 if not reason:
-                    return "go", None
+                    return "none", None
             self.paused = {"where": where, "reason": reason, "tool": tool, "input": tool_input}
             self.fut = asyncio.get_running_loop().create_future()
             if step:
@@ -469,6 +673,10 @@ class Debugger(App):
             self.fut.set_result((kind, payload))
 
     # ------------------------------------------------------------- actions
+
+    def check_action(self, action, _parameters):
+        """Browse mode has no run, so it hides the keys that drive one."""
+        return self.live or action not in ("step", "cont", "skip", "edit")
 
     def action_step(self):
         self.mode = "step"
@@ -493,9 +701,16 @@ class Debugger(App):
             if text is None or self.paused is not paused:
                 return
             try:
-                self.resolve("edit", json.loads(text))
+                value = json.loads(text)
             except json.JSONDecodeError as e:
-                self.notify(f"invalid JSON: {e}", severity="error")
+                self.notify(f"invalid JSON: {e}", severity="error", markup=False)
+                return
+            if not isinstance(value, dict):
+                # The SDK would send null as "no change", so the old input would run.
+                self.notify("a tool input must be a JSON object: nothing changed",
+                            severity="error", markup=False)
+                return
+            self.resolve("edit", value)
 
         self.push_screen(EditScreen(paused["tool"], json.dumps(paused["input"], indent=2)), done)
 
@@ -503,12 +718,13 @@ class Debugger(App):
         def done(expr):
             if not expr or not expr.strip():
                 return
-            try:
-                compile(expr, "<breakpoint>", "eval")
-            except SyntaxError as e:
-                self.notify(f"bad expression: {e.msg}", severity="error")
+            expr = expr.strip()
+            error = break_error(expr)
+            if error:
+                self.notify(error, severity="error", markup=False)
                 return
-            self.breakpoints.append(expr.strip())
+            self.breakpoints.append(expr)
+            self.warn_breaks([expr])
             self.refresh_view()
 
         self.push_screen(AskScreen("Break when… (" + " ".join(BP_VARS) + ")",
@@ -520,17 +736,22 @@ class Debugger(App):
 
     async def action_quit_dbg(self):
         self.resolve("skip")
+        problem = None
         if self.client:
             try:
                 await asyncio.wait_for(self.client.interrupt(), 3)
-            except Exception:  # noqa: BLE001 - quitting anyway
-                pass
-        self.exit()
+            except Exception as e:  # noqa: BLE001 - quit anyway, but say what went wrong
+                problem = Text(f"debugger: could not stop the run while quitting: {e!r}")
+        self.exit(message=problem)
 
     # ------------------------------------------------------------- view
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted):
         if event.row_key is None or event.row_key.value is None:
+            return
+        # A refill of a table moves its cursor to the top and back. Those events come late,
+        # when the cursor is already back, and must not change what the user looks at.
+        if event.cursor_row != event.data_table.cursor_row:
             return
         if event.data_table.id == "steps":
             n = int(event.row_key.value)
@@ -542,7 +763,9 @@ class Debugger(App):
             if i < len(self.items):
                 at, kind, label, tok, text = self.items[i]
                 box = self.query_one("#inspect", TextArea)
-                box.border_title = f"Inspect · {label} · ~{dp.fmt(tok)} tokens"
+                # Content, not a string: a label is any text, and a string would be
+                # read as markup.
+                box.border_title = Content(f"Inspect · {label} · ~{dp.fmt(tok)} tokens")
                 box.load_text(text[:200_000] or "(empty)")
 
     def refresh_view(self):
@@ -561,8 +784,7 @@ class Debugger(App):
             table.add_row(
                 str(s["n"]), self.threads.get(s["thread"], "?"), dp.fmt(s["ctx"]),
                 dp.fmt_delta(s["delta"]), dp.fmt(u.get("cache_read_input_tokens", 0)),
-                dp.fmt(u.get("cache_creation_input_tokens", 0)), dp.fmt(u.get("output_tokens", 0)),
-                dp.money(s["cost"]),
+                dp.fmt(u.get("cache_creation_input_tokens", 0)), dp.fmt_out(s), dp.fmt_cost(s),
                 f"[{style}]{escape(dp.action(s))}[/]" if style else escape(dp.action(s)),
                 key=str(s["n"]),
             )
@@ -587,28 +809,35 @@ class Debugger(App):
             grid.add_row("", "")
         if s:
             u = s["usage"]
-            grid.add_row("step", f"{s['n']}  ({self.threads.get(s['thread'], '?')}, {s['model']})")
+            grid.add_row("step", f"{s['n']}  ({self.threads.get(s['thread'], '?')}, "
+                                 f"{escape(s['model'])})")
             grid.add_row("context", f"{dp.fmt(s['ctx'])}  (Δ {dp.fmt_delta(s['delta'])})")
             grid.add_row("cache read", dp.fmt(u.get("cache_read_input_tokens", 0)))
             grid.add_row("cache write", dp.fmt(u.get("cache_creation_input_tokens", 0)))
             grid.add_row("input", dp.fmt(u.get("input_tokens", 0)))
-            grid.add_row("output", dp.fmt(u.get("output_tokens", 0)))
-            grid.add_row("cost", dp.money(s["cost"]) + ("" if s["cost"] is not None
-                                                       else "  (at the end, or --price-in)"))
-            grid.add_row("re-read by", f"{s['reads_left']} call(s) in this thread")
+            grid.add_row("output", dp.fmt_out(s) + ("  (estimate)" if s.get("out_est") else ""))
+            grid.add_row("cost", dp.fmt_cost(s) + ("" if s["cost"] is not None
+                                                else "  (at the end, or --price-in)"))
+            grid.add_row("read by", f"{s['reads_left']} call(s) in this thread, this one included")
             for w in s["warn"]:
                 grid.add_row("[red]warning[/]", f"[red]{escape(w)}[/]")
         grid.add_row("", "")
         grid.add_row("mode", self.mode)
         grid.add_row("breakpoints", escape(" | ".join(self.breakpoints)) or "none")
-        if self.result:
-            r = self.result
-            grid.add_row("run total", f"{dp.money(r['total_cost_usd'])} · "
-                                      f"{(r['duration_ms'] or 0) / 1000:.1f}s · "
-                                      f"{r['num_turns']} turns")
+        result = self.run_data["result"]
+        if result:
+            # As in the report: turns and time count per result; the last cost covers the run.
+            events = self.run_data.get("results") or [result]
+            secs = sum(r.get("duration_ms") or 0 for r in events) / 1000
+            turns = sum(r.get("num_turns") or 0 for r in events)
+            grid.add_row("run total", f"{dp.money(result.get('total_cost_usd'))} · "
+                                      f"{secs:.1f}s · {turns} turns")
         self.query_one("#vars", Static).update(grid)
 
         ctx = self.query_one("#context", DataTable)
+        # A refresh of the same step keeps the row the user is reading.
+        row = ctx.cursor_row if s and self.ctx_step == s["n"] else 0
+        self.ctx_step = s["n"] if s else None
         ctx.clear()
         self.items = context_items(self.run_data, s) if s else []
         total = max(s["ctx"], 1) if s else 1
@@ -617,6 +846,8 @@ class Debugger(App):
             label_cell = f"[bold red]{escape(label)}[/]" if big else escape(label)
             ctx.add_row(str(at), kind, dp.fmt(tok), f"{100 * tok // total}%", label_cell,
                         key=str(i))
+        if 0 < row < len(self.items):
+            ctx.move_cursor(row=row)
         if s:
             ctx.border_title = f"Context sent at step {s['n']} · {dp.fmt(s['ctx'])} tokens"
 
@@ -627,11 +858,23 @@ class Debugger(App):
             p = self.paused
             bar.add_class("paused")
             keys = "n step · c continue" + (" · s skip · e edit" if p["where"] == "before" else "")
-            bar.update(f"PAUSED {p['where']} {escape(p['tool'])} ({escape(p['reason'])}) · {keys}")
+            bar.update(Content(f"PAUSED {p['where']} {p['tool']} ({p['reason']}) · {keys}"))
         else:
             bar.remove_class("paused")
-            bar.update(f"{self.status} · mode {self.mode} · {n} calls · "
-                       f"{len(self.breakpoints)} breakpoint(s)")
+            bar.update(Content(f"{self.status} · mode {self.mode} · {n} calls · "
+                               f"{len(self.breakpoints)} breakpoint(s)"))
+
+
+def keys_from_terminal():
+    """Textual reads keys from stdin. After a piped prompt, stdin is at its end, so the keys
+    come from the terminal instead."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError as e:
+        sys.exit("debugger: the prompt came from stdin, and there is no terminal to read "
+                 f"keys from: {e.strerror or e}")
+    os.dup2(fd, 0)
+    os.close(fd)
 
 
 def parse_args(argv=None):
@@ -643,7 +886,7 @@ def parse_args(argv=None):
     ap.add_argument("--continue", dest="cont", action="store_true",
                     help="start in continue mode (pause only on breakpoints)")
     ap.add_argument("--model")
-    ap.add_argument("--max-turns", type=int)
+    ap.add_argument("--max-turns", type=dp.positive_int)
     ap.add_argument("--allow-writes", action="store_true",
                     help="allow Edit/Write/NotebookEdit (blocked by default)")
     ap.add_argument("--cwd", default=os.getcwd(), help="directory to run the prompt in")
@@ -654,21 +897,24 @@ def parse_args(argv=None):
     args = ap.parse_args(argv)
 
     args.prompt = " ".join(args.prompt).strip()
-    if args.session is None and not args.prompt and not sys.stdin.isatty():
-        args.prompt = sys.stdin.read().strip()
+    if args.session is None and not args.prompt and sys.stdin and not sys.stdin.isatty():
+        args.prompt = dp.read_stdin()
+        if args.prompt:
+            keys_from_terminal()
     if args.session is None and not args.prompt:
         ap.error("give a prompt, or --session to browse a finished session")
     dp.CWD = args.cwd
     for expr in args.breaks or []:
-        try:
-            compile(expr, "<breakpoint>", "eval")
-        except SyntaxError as e:
-            ap.error(f"bad --break expression {expr!r}: {e.msg}")
+        error = break_error(expr)
+        if error:
+            ap.error(f"bad --break expression {expr!r}: {error}")
     return args
 
 
 def main():
-    Debugger(parse_args()).run()
+    app = Debugger(parse_args())
+    app.run()
+    sys.exit(app.return_code or (1 if app.failed else 0))
 
 
 if __name__ == "__main__":
